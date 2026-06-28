@@ -1,0 +1,1336 @@
+// just some reversing notes — 10.0.26100.8655
+
+function validating memory regions before Warbird decryption / user page modification.
+
+Key protections:
+
+Image Information Query (MemoryImageInformation class 6) — gets PE-related metadata.
+Code Integrity Check via the global qword_140F049A0 + guarded dispatch — this is the heart of the CI enforcement that replaced older SeValidate* functions.
+Optional strict bounds + protection check (MemoryBasicInformation) — ensures the region is properly sized and has the expected protection (PAGE_EXECUTE_READWRITE).
+
+// __int64 __fastcall MmValidateMemoryRegion(
+//     PVOID BaseAddress,   // rcx
+//     ULONG Size,          // rdx
+//     ULONG Flags          // r8
+// )
+__int64 MmValidateMemoryRegion(PVOID BaseAddress, ULONG Size, ULONG Flags)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    MEMORY_IMAGE_INFORMATION ImageInfo = {0};
+    MEMORY_BASIC_INFORMATION BasicInfo = {0};
+    ULONG ReturnLength;
+
+    // Query detailed image/memory information (class 6)
+    Status = ZwQueryVirtualMemory(
+        ZwCurrentProcess(),           // -1
+        BaseAddress,
+        MemoryImageInformation,       // 6
+        &ImageInfo,
+        sizeof(ImageInfo),
+        &ReturnLength
+    );
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    // === Critical CI / Code Integrity Check ===
+    if (g_CiContext != NULL)   // qword_140F049A0
+    {
+        ULONG ImageFlags = ImageInfo.SomeFlags >> 2;
+        ImageFlags &= 0xF;
+
+        // Call through guarded dispatch (CFG / CFI protection)
+        if (!_guard_dispatch_icall_no_overrides(g_CiContext, 0xC, ImageFlags))
+        {
+            return STATUS_INVALID_IMAGE_HASH;   // 0xC0000428
+        }
+    }
+
+    // Optional deeper validation if Flags != 0
+    if (Flags != 0)
+    {
+        Status = ZwQueryVirtualMemory(
+            ZwCurrentProcess(),
+            BaseAddress,
+            MemoryBasicInformation,
+            &BasicInfo,
+            sizeof(BasicInfo),
+            &ReturnLength
+        );
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        // Strict bounds + protection check
+        if (BaseAddress < BasicInfo.BaseAddress ||
+            (BYTE*)BaseAddress + Size > (BYTE*)BasicInfo.BaseAddress + BasicInfo.RegionSize ||
+            BasicInfo.Protect != PAGE_EXECUTE_READWRITE)   // 0x20
+        {
+            return STATUS_INVALID_PARAMETER;   // 0xC000000D
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+PAGE:00000001409E4A84 MmValidateMemoryRegion proc near        ; CODE XREF: WbCopyWarbirdSegmentToUserProcess+6B↑p
+PAGE:00000001409E4A84                                         ; WbCreateHeapExecutedBlock+16C↑p ...
+PAGE:00000001409E4A84
+PAGE:00000001409E4A84 MemoryInformationLength= qword ptr -60h
+PAGE:00000001409E4A84 ReturnLength    = qword ptr -58h
+PAGE:00000001409E4A84 var_50          = qword ptr -50h
+PAGE:00000001409E4A84 MemoryInformation= xmmword ptr -48h
+PAGE:00000001409E4A84 var_38          = qword ptr -38h
+PAGE:00000001409E4A84 var_30          = xmmword ptr -30h
+PAGE:00000001409E4A84 var_20          = xmmword ptr -20h
+PAGE:00000001409E4A84 var_10          = xmmword ptr -10h
+PAGE:00000001409E4A84 var_s0          = byte ptr  0
+PAGE:00000001409E4A84 arg_18          = qword ptr  28h
+PAGE:00000001409E4A84
+PAGE:00000001409E4A84                 mov     r11, rsp
+PAGE:00000001409E4A87                 mov     [r11+8], rbx
+PAGE:00000001409E4A8B                 mov     [r11+10h], rsi
+PAGE:00000001409E4A8F                 mov     [r11+18h], rdi
+PAGE:00000001409E4A93                 push    rbp
+PAGE:00000001409E4A94                 mov     rbp, rsp
+PAGE:00000001409E4A97                 sub     rsp, 80h
+PAGE:00000001409E4A9E                 xor     eax, eax
+PAGE:00000001409E4AA0                 mov     esi, edx
+PAGE:00000001409E4AA2                 and     [rbp+var_50], rax
+PAGE:00000001409E4AA6                 lea     r9, [rbp+MemoryInformation] ; MemoryInformation
+PAGE:00000001409E4AAA                 and     [rbp+arg_18], rax
+PAGE:00000001409E4AAE                 xorps   xmm0, xmm0
+PAGE:00000001409E4AB1                 mov     [rbp+var_38], rax
+PAGE:00000001409E4AB5                 mov     edi, r8d
+PAGE:00000001409E4AB8                 lea     rax, [rbp+arg_18]
+PAGE:00000001409E4ABC                 mov     rbx, rcx
+PAGE:00000001409E4ABF                 mov     rdx, rcx        ; BaseAddress
+PAGE:00000001409E4AC2                 mov     [r11-60h], rax
+PAGE:00000001409E4AC6                 mov     r8d, 6          ; MemoryInformationClass
+PAGE:00000001409E4ACC                 mov     qword ptr [r11-68h], 18h
+PAGE:00000001409E4AD4                 or      rcx, 0FFFFFFFFFFFFFFFFh ; ProcessHandle
+PAGE:00000001409E4AD8                 movups  [rbp+var_30], xmm0
+PAGE:00000001409E4ADC                 movups  [rbp+var_20], xmm0
+PAGE:00000001409E4AE0                 movups  [rbp+var_10], xmm0
+PAGE:00000001409E4AE4                 movups  [rbp+MemoryInformation], xmm0
+PAGE:00000001409E4AE8                 call    ZwQueryVirtualMemory
+PAGE:00000001409E4AED                 mov     r8d, eax
+PAGE:00000001409E4AF0                 test    eax, eax
+PAGE:00000001409E4AF2                 js      short loc_1409E4B5F
+PAGE:00000001409E4AF4                 mov     ecx, dword ptr [rbp+var_38]
+PAGE:00000001409E4AF7                 mov     rax, cs:qword_140F049A0
+PAGE:00000001409E4AFE                 shr     ecx, 2
+PAGE:00000001409E4B01                 and     cl, 0Fh
+PAGE:00000001409E4B04                 test    rax, rax
+PAGE:00000001409E4B07                 jz      short loc_1409E4B7C
+PAGE:00000001409E4B09                 mov     dl, 0Ch
+PAGE:00000001409E4B0B                 call    _guard_dispatch_icall_no_overrides
+PAGE:00000001409E4B10                 test    eax, eax
+PAGE:00000001409E4B12                 jz      short loc_1409E4B7C
+PAGE:00000001409E4B14                 xor     r8d, r8d        ; MemoryInformationClass
+PAGE:00000001409E4B17                 test    edi, edi
+PAGE:00000001409E4B19                 jz      short loc_1409E4B5F
+PAGE:00000001409E4B1B                 lea     rax, [rbp+var_50]
+PAGE:00000001409E4B1F                 mov     rdx, rbx        ; BaseAddress
+PAGE:00000001409E4B22                 mov     [rsp+80h+ReturnLength], rax ; ReturnLength
+PAGE:00000001409E4B27                 lea     r9, [rbp+var_30] ; MemoryInformation
+PAGE:00000001409E4B2B                 or      rcx, 0FFFFFFFFFFFFFFFFh ; ProcessHandle
+PAGE:00000001409E4B2F                 mov     [rsp+80h+MemoryInformationLength], 30h ; '0' ; MemoryInformationLength
+PAGE:00000001409E4B38                 call    ZwQueryVirtualMemory
+PAGE:00000001409E4B3D                 mov     r8d, eax
+PAGE:00000001409E4B40                 test    eax, eax
+PAGE:00000001409E4B42                 js      short loc_1409E4B5F
+PAGE:00000001409E4B44                 mov     rcx, qword ptr [rbp+var_30]
+PAGE:00000001409E4B48                 cmp     rbx, rcx
+PAGE:00000001409E4B4B                 jb      short loc_1409E4B84
+PAGE:00000001409E4B4D                 add     rcx, qword ptr [rbp+var_20+8]
+PAGE:00000001409E4B51                 add     rsi, rbx
+PAGE:00000001409E4B54                 cmp     rsi, rcx
+PAGE:00000001409E4B57                 ja      short loc_1409E4B84
+PAGE:00000001409E4B59                 cmp     dword ptr [rbp+var_10+4], 20h ; ' '
+PAGE:00000001409E4B5D                 jnz     short loc_1409E4B84
+PAGE:00000001409E4B5F
+PAGE:00000001409E4B5F loc_1409E4B5F:                          ; CODE XREF: MmValidateMemoryRegion+6E↑j
+PAGE:00000001409E4B5F                                         ; MmValidateMemoryRegion+95↑j ...
+PAGE:00000001409E4B5F                 lea     r11, [rsp+80h+var_s0]
+PAGE:00000001409E4B67                 mov     eax, r8d
+PAGE:00000001409E4B6A                 mov     rbx, [r11+10h]
+PAGE:00000001409E4B6E                 mov     rsi, [r11+18h]
+PAGE:00000001409E4B72                 mov     rdi, [r11+20h]
+PAGE:00000001409E4B76                 mov     rsp, r11
+PAGE:00000001409E4B79                 pop     rbp
+PAGE:00000001409E4B7A                 retn
+PAGE:00000001409E4B7A ; ---------------------------------------------------------------------------
+PAGE:00000001409E4B7B                 align 4
+PAGE:00000001409E4B7C
+PAGE:00000001409E4B7C loc_1409E4B7C:                          ; CODE XREF: MmValidateMemoryRegion+83↑j
+PAGE:00000001409E4B7C                                         ; MmValidateMemoryRegion+8E↑j
+PAGE:00000001409E4B7C                 mov     r8d, STATUS_INVALID_IMAGE_HASH
+PAGE:00000001409E4B82                 jmp     short loc_1409E4B5F
+PAGE:00000001409E4B84 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4B84
+PAGE:00000001409E4B84 loc_1409E4B84:                          ; CODE XREF: MmValidateMemoryRegion+C7↑j
+PAGE:00000001409E4B84                                         ; MmValidateMemoryRegion+D3↑j ...
+PAGE:00000001409E4B84                 mov     r8d, STATUS_INVALID_PARAMETER
+PAGE:00000001409E4B8A                 jmp     short loc_1409E4B5F
+PAGE:00000001409E4B8A MmValidateMemoryRegion endp
+
+// __int64 __fastcall WbMakeUserExecutablePagesKernelWritable(
+//     PVOID  UserAddress,      // rcx
+//     ULONG  Length,           // rdx
+//     PMDL*  OutMdl,           // r8
+//     PVOID* OutKernelMapping  // r9
+// )
+__int64 WbMakeUserExecutablePagesKernelWritable(
+    PVOID UserAddress,
+    ULONG Length,
+    PMDL* OutMdl,
+    PVOID* OutKernelMapping)
+{
+    PMDL Mdl = NULL;
+    PVOID KernelVa = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    __try
+    {
+        // 1. Allocate MDL for the user region
+        Mdl = IoAllocateMdl(UserAddress, Length, FALSE, FALSE, NULL);
+        if (!Mdl)
+        {
+            Status = STATUS_NO_MEMORY;
+            goto Cleanup;
+        }
+
+        // 2. Probe and lock the pages (kernel tries to access user memory safely)
+        MmProbeAndLockPagesPrivate(Mdl, KernelMode, IoReadAccess);  // or similar
+
+        // 3. Check if pages are already mapped
+        if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
+        {
+            KernelVa = Mdl->MappedSystemVa;
+        }
+        else
+        {
+            // 4. Map the locked pages into kernel address space with executable + writable cache type
+            KernelVa = MmMapLockedPagesSpecifyCache(
+                Mdl,
+                KernelMode,
+                MmCached,                    // or specific cache type
+                NULL,
+                FALSE,
+                NormalPagePriority | 0x20    // Priority flag seen in disassembly
+            );
+        }
+
+        if (!KernelVa)
+        {
+            Status = STATUS_NO_MEMORY;
+            goto Cleanup;
+        }
+
+        // Success path
+        if (OutKernelMapping)
+            *OutKernelMapping = KernelVa;
+
+        if (OutMdl)
+            *OutMdl = Mdl;
+
+        return STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = GetExceptionCode();
+    }
+
+Cleanup:
+    // Cleanup on failure
+    if (Mdl)
+    {
+        MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+    }
+
+    return Status;
+}
+
+PAGE:00000001409E4BC0 ; __int64 __fastcall WbMakeUserExecutablePagesKernelWritable(void *pAddr, ULONG nLength, PMDL *a3, _QWORD *a4)
+PAGE:00000001409E4BC0 WbMakeUserExecutablePagesKernelWritable proc near
+PAGE:00000001409E4BC0                                         ; CODE XREF: sub_1409E4360+138↑p
+PAGE:00000001409E4BC0                                         ; MmMakeUserCodeOrDataWritable+9B↑p ...
+PAGE:00000001409E4BC0
+PAGE:00000001409E4BC0 var_48          = dword ptr -48h
+PAGE:00000001409E4BC0 Priority        = dword ptr -40h
+PAGE:00000001409E4BC0 var_34          = dword ptr -34h
+PAGE:00000001409E4BC0 var_30          = dword ptr -30h
+PAGE:00000001409E4BC0 var_28          = qword ptr -28h
+PAGE:00000001409E4BC0 var_20          = qword ptr -20h
+PAGE:00000001409E4BC0 var_8           = byte ptr -8
+PAGE:00000001409E4BC0
+PAGE:00000001409E4BC0 ; FUNCTION CHUNK AT PAGE:0000000140B006E8 SIZE 00000036 BYTES
+PAGE:00000001409E4BC0 ; FUNCTION CHUNK AT PAGE:0000000140B27D22 SIZE 0000000E BYTES
+PAGE:00000001409E4BC0
+PAGE:00000001409E4BC0 ; __unwind { // __C_specific_handler
+PAGE:00000001409E4BC0                 mov     rax, rsp
+PAGE:00000001409E4BC3                 mov     [rax+8], rbx
+PAGE:00000001409E4BC7                 mov     [rax+10h], rsi
+PAGE:00000001409E4BCB                 mov     [rax+18h], rdi
+PAGE:00000001409E4BCF                 mov     [rax+20h], r14
+PAGE:00000001409E4BD3                 push    r15
+PAGE:00000001409E4BD5                 sub     rsp, 60h
+PAGE:00000001409E4BD9                 mov     r15, r9
+PAGE:00000001409E4BDC                 mov     r14, r8
+PAGE:00000001409E4BDF                 and     qword ptr [rax-28h], 0
+PAGE:00000001409E4BE4                 xor     esi, esi
+PAGE:00000001409E4BE6                 mov     [rax-30h], esi
+PAGE:00000001409E4BE9                 xor     edi, edi
+PAGE:00000001409E4BEB                 mov     [rax-34h], edi
+PAGE:00000001409E4BEE
+PAGE:00000001409E4BEE loc_1409E4BEE:                          ; DATA XREF: .rdata:00000001400A4B58↑o
+PAGE:00000001409E4BEE ;   __try { // __except at loc_1409E4C64
+PAGE:00000001409E4BEE                 and     [rax-48h], rdi
+PAGE:00000001409E4BF2                 xor     r9d, r9d        ; ChargeQuota
+PAGE:00000001409E4BF5                 xor     r8d, r8d        ; SecondaryBuffer
+PAGE:00000001409E4BF8                 call    IoAllocateMdl
+PAGE:00000001409E4BFD                 mov     rbx, rax
+PAGE:00000001409E4C00                 mov     [rsp+68h+var_28], rax
+PAGE:00000001409E4C05                 test    rax, rax
+PAGE:00000001409E4C08                 jz      short loc_1409E4C57
+PAGE:00000001409E4C0A                 mov     rcx, rax
+PAGE:00000001409E4C0D                 call    MmProbeAndLockPagesPrivate
+PAGE:00000001409E4C12                 lea     esi, [rdi+1]
+PAGE:00000001409E4C15                 mov     [rsp+68h+var_30], esi
+PAGE:00000001409E4C19                 test    byte ptr [rbx+0Ah], 5
+PAGE:00000001409E4C1D                 jz      short loc_1409E4C38
+PAGE:00000001409E4C1F                 mov     rax, [rbx+18h]
+PAGE:00000001409E4C23
+PAGE:00000001409E4C23 loc_1409E4C23:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+95↓j
+PAGE:00000001409E4C23                 mov     [rsp+68h+var_20], rax
+PAGE:00000001409E4C28                 test    rax, rax
+PAGE:00000001409E4C2B                 jnz     short loc_1409E4C62
+PAGE:00000001409E4C2D                 mov     edi, STATUS_NO_MEMORY
+PAGE:00000001409E4C32                 mov     [rsp+68h+var_34], edi
+PAGE:00000001409E4C36                 jmp     short loc_1409E4C87
+PAGE:00000001409E4C38 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4C38
+PAGE:00000001409E4C38 loc_1409E4C38:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+5D↑j
+PAGE:00000001409E4C38                 mov     [rsp+68h+Priority], 40000020h ; Priority
+PAGE:00000001409E4C40                 and     [rsp+68h+var_48], 0
+PAGE:00000001409E4C45                 xor     r9d, r9d        ; RequestedAddress
+PAGE:00000001409E4C48                 mov     r8d, esi        ; CacheType
+PAGE:00000001409E4C4B                 xor     edx, edx        ; AccessMode
+PAGE:00000001409E4C4D                 mov     rcx, rbx        ; MemoryDescriptorList
+PAGE:00000001409E4C50                 call    MmMapLockedPagesSpecifyCache
+PAGE:00000001409E4C55                 jmp     short loc_1409E4C23
+PAGE:00000001409E4C57 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4C57
+PAGE:00000001409E4C57 loc_1409E4C57:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+48↑j
+PAGE:00000001409E4C57                 mov     edi, STATUS_NO_MEMORY
+PAGE:00000001409E4C5C                 mov     [rsp+68h+var_34], edi
+PAGE:00000001409E4C60                 jmp     short loc_1409E4C87
+PAGE:00000001409E4C62 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4C62
+PAGE:00000001409E4C62 loc_1409E4C62:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+6B↑j
+PAGE:00000001409E4C62                 jmp     short loc_1409E4C75
+PAGE:00000001409E4C62 ;   } // starts at 1409E4BEE
+PAGE:00000001409E4C64 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4C64
+PAGE:00000001409E4C64 loc_1409E4C64:                          ; DATA XREF: .rdata:000000014000F010↑o
+PAGE:00000001409E4C64                                         ; .rdata:00000001400A4B58↑o
+PAGE:00000001409E4C64 ;   __except(WbMakeUserExecutablePagesKernelWritable$filt$0) // owned by 1409E4BEE
+PAGE:00000001409E4C64                 mov     edi, eax
+PAGE:00000001409E4C66                 mov     [rsp+68h+var_34], eax
+PAGE:00000001409E4C6A                 mov     rbx, [rsp+68h+var_28]
+PAGE:00000001409E4C6F                 mov     esi, [rsp+68h+var_30]
+PAGE:00000001409E4C73                 jmp     short loc_1409E4C87
+PAGE:00000001409E4C75 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4C75
+PAGE:00000001409E4C75 loc_1409E4C75:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable:loc_1409E4C62↑j
+PAGE:00000001409E4C75                 test    r15, r15
+PAGE:00000001409E4C78                 jz      short loc_1409E4C7D
+PAGE:00000001409E4C7A                 mov     [r15], rax
+PAGE:00000001409E4C7D
+PAGE:00000001409E4C7D loc_1409E4C7D:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+B8↑j
+PAGE:00000001409E4C7D                 test    r14, r14
+PAGE:00000001409E4C80                 jz      short loc_1409E4C87
+PAGE:00000001409E4C82                 mov     [r14], rbx
+PAGE:00000001409E4C85                 xor     ebx, ebx
+PAGE:00000001409E4C87
+PAGE:00000001409E4C87 loc_1409E4C87:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+76↑j
+PAGE:00000001409E4C87                                         ; WbMakeUserExecutablePagesKernelWritable+A0↑j ...
+PAGE:00000001409E4C87                 test    rbx, rbx
+PAGE:00000001409E4C8A                 jnz     short loc_1409E4CAA
+PAGE:00000001409E4C8C
+PAGE:00000001409E4C8C loc_1409E4C8C:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+14316B↓j
+PAGE:00000001409E4C8C                 mov     eax, edi
+PAGE:00000001409E4C8E                 lea     r11, [rsp+68h+var_8]
+PAGE:00000001409E4C93                 mov     rbx, [r11+10h]
+PAGE:00000001409E4C97                 mov     rsi, [r11+18h]
+PAGE:00000001409E4C9B                 mov     rdi, [r11+20h]
+PAGE:00000001409E4C9F                 mov     r14, [r11+28h]
+PAGE:00000001409E4CA3                 mov     rsp, r11
+PAGE:00000001409E4CA6                 pop     r15
+PAGE:00000001409E4CA8                 retn
+PAGE:00000001409E4CA8 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4CA9                 align 2
+PAGE:00000001409E4CAA
+PAGE:00000001409E4CAA loc_1409E4CAA:                          ; CODE XREF: WbMakeUserExecutablePagesKernelWritable+CA↑j
+PAGE:00000001409E4CAA                 test    esi, esi
+PAGE:00000001409E4CAC                 jz      loc_140B27D22
+PAGE:00000001409E4CB2                 mov     rcx, rbx        ; MemoryDescriptorList
+PAGE:00000001409E4CB5                 call    MmUnlockPages
+PAGE:00000001409E4CBA                 nop
+PAGE:00000001409E4CBB                 jmp     loc_140B27D22
+PAGE:00000001409E4CBB ; } // starts at 1409E4BC0
+PAGE:00000001409E4CBB WbMakeUserExecutablePagesKernelWritable endp
+
+
+PAGE:00000001409E4B94 WbMakeUserPagesKernelWritable proc near ; CODE XREF: WbCopyWarbirdSegmentToUserProcess+A4↑p
+PAGE:00000001409E4B94                                         ; KiUserMemoryHandler+82↓p
+PAGE:00000001409E4B94                                         ; DATA XREF: ...
+PAGE:00000001409E4B94
+PAGE:00000001409E4B94 arg_20          = qword ptr  28h
+PAGE:00000001409E4B94
+PAGE:00000001409E4B94                 sub     rsp, 28h
+PAGE:00000001409E4B98                 mov     rax, r9
+PAGE:00000001409E4B9B                 test    r8d, r8d
+PAGE:00000001409E4B9E                 mov     r9, [rsp+28h+arg_20]
+PAGE:00000001409E4BA3                 mov     r8, rax
+PAGE:00000001409E4BA6                 jz      short loc_1409E4BB3
+PAGE:00000001409E4BA8                 call    WbMakeUserExecutablePagesKernelWritable
+PAGE:00000001409E4BAD
+PAGE:00000001409E4BAD loc_1409E4BAD:                          ; CODE XREF: WbMakeUserPagesKernelWritable+24↓j
+PAGE:00000001409E4BAD                 add     rsp, 28h
+PAGE:00000001409E4BB1                 retn
+PAGE:00000001409E4BB1 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4BB2                 db 0CCh
+PAGE:00000001409E4BB3 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4BB3
+PAGE:00000001409E4BB3 loc_1409E4BB3:                          ; CODE XREF: WbMakeUserPagesKernelWritable+12↑j
+PAGE:00000001409E4BB3                 call    WbMakeUserDataPagesKernelWritable
+PAGE:00000001409E4BB8                 jmp     short loc_1409E4BAD
+PAGE:00000001409E4BB8 WbMakeUserPagesKernelWritable endp
+
+
+// High-level pseudo-code for sub_1403FF920
+__int64 __fastcall WbMixWarbirdBlockV1(
+    BYTE*  Key,                    // rcx - key / state buffer
+    BYTE*  Src,                    // rdx - source buffer
+    DWORD  Size,                   // r9  - number of bytes
+    BYTE*  Output,                 // r8  - destination
+    BYTE*  ExtraOut,               // arg_20 - extra output (often last byte / header)
+    DWORD  Flags,                  // arg_28 - some control / key material
+    BYTE*  FinalStateOut           // arg_30 - final state pointer
+)
+{
+    if (Size == 0)
+        return 0;
+
+    // Save the last byte (often used as a simple checksum / header)
+    BYTE lastByte = Src[Size - 1];
+    *ExtraOut = lastByte;
+
+    DWORD remainder = Size & 7;           // bytes % 8
+    DWORD fullBlocks = Size >> 3;         // full 8-byte blocks
+
+    DWORD stateA = Flags;
+    DWORD stateB = ~Flags;                // common Warbird pattern
+
+    // === Phase 1: Mix the remainder (0-7 bytes) ===
+    if (remainder != 0)
+    {
+        // Run 9 mixing rounds on small block
+        DWORD v1 = WbWarbirdMixRound(Key, 9, ...);
+        DWORD v2 = WbWarbirdMixRound(Key, 8, ...);
+        DWORD v3 = WbWarbirdMixRound(Key, 7, ...);
+        // ... continue down to round 0 with heavy XOR chaining
+
+        // Copy remainder to a temp buffer on stack
+        BYTE temp[8] = {0};
+        memmove(temp, Src, remainder);
+
+        // More mixing on the temp buffer
+        // ...
+
+        // Copy mixed remainder to final Output
+        memmove(Output, temp, remainder);
+
+        // Update running state
+    }
+
+    // === Phase 2: Process full 8-byte blocks ===
+    if (fullBlocks > 0)
+    {
+        BYTE* dst = Output + remainder;
+        BYTE* srcPos = Src + remainder;
+
+        for (DWORD i = 0; i < fullBlocks; i++)
+        {
+            QWORD block = *(QWORD*)srcPos;   // read 8 bytes
+
+            DWORD x = /* running state A */;
+            DWORD y = /* running state B */;
+
+            // 9 mixing rounds on this block
+            for (int round = 9; round >= 0; round--)
+            {
+                DWORD mixed = WbWarbirdMixRound(Key, round, block, x, y, ...);
+
+                // Heavy accumulation with XORs between rounds
+                x = mixed ^ previous;
+                y = ...;
+            }
+
+            // Write final mixed 8 bytes
+            *(DWORD*)dst     = finalDword1;
+            *(DWORD*)(dst+4) = finalDword2;
+
+            dst += 8;
+            srcPos += 8;
+        }
+    }
+
+    // Final post-processing
+    // Update final state, checksums, etc.
+
+    if (FinalStateOut)
+        *FinalStateOut = ...;
+
+    return 0;   // success / status
+}
+
+.text:00000001403FF920 WbMixWarbirdBlockV1 proc near             ; CODE XREF: sub_1409E48AC+160↓p
+.text:00000001403FF920                                         ; WbExecuteUserMemoryOperation+C7↓p
+.text:00000001403FF920                                         ; DATA XREF: ...
+.text:00000001403FF920
+.text:00000001403FF920 Src             = qword ptr -58h
+.text:00000001403FF920 var_50          = qword ptr -50h
+.text:00000001403FF920 var_48          = qword ptr -48h
+.text:00000001403FF920 arg_0           = qword ptr  8
+.text:00000001403FF920 arg_8           = qword ptr  10h
+.text:00000001403FF920 arg_10          = qword ptr  18h
+.text:00000001403FF920 Size            = qword ptr  20h
+.text:00000001403FF920 arg_20          = qword ptr  28h
+.text:00000001403FF920 arg_28          = dword ptr  30h
+.text:00000001403FF920 arg_30          = qword ptr  38h
+.text:00000001403FF920
+.text:00000001403FF920                 test    r9d, r9d
+.text:00000001403FF923                 jz      locret_1403FFC85
+.text:00000001403FF929                 mov     [rsp+arg_8], rbx
+.text:00000001403FF92E                 mov     [rsp+arg_10], r8
+.text:00000001403FF933                 mov     [rsp+arg_0], rcx
+.text:00000001403FF938                 push    rbp
+.text:00000001403FF939                 push    rsi
+.text:00000001403FF93A                 push    rdi
+.text:00000001403FF93B                 push    r12
+.text:00000001403FF93D                 push    r13
+.text:00000001403FF93F                 push    r14
+.text:00000001403FF941                 push    r15
+.text:00000001403FF943                 sub     rsp, 40h
+.text:00000001403FF947                 mov     r13d, [rsp+78h+arg_28]
+.text:00000001403FF94F                 lea     eax, [r9-1]
+.text:00000001403FF953                 mov     r11b, [rax+rdx]
+.text:00000001403FF957                 mov     r15d, r13d
+.text:00000001403FF95A                 mov     rax, [rsp+78h+arg_30]
+.text:00000001403FF962                 mov     r14d, r9d
+.text:00000001403FF965                 mov     rdi, [rsp+78h+arg_20]
+.text:00000001403FF96D                 mov     r12, rdx
+.text:00000001403FF970                 mov     rbp, rcx
+.text:00000001403FF973                 not     r15d
+.text:00000001403FF976                 mov     [rax], r11b
+.text:00000001403FF979                 mov     eax, r9d
+.text:00000001403FF97C                 and     eax, 7
+.text:00000001403FF97F                 mov     dword ptr [rsp+78h+Size], eax
+.text:00000001403FF986                 jz      loc_1403FFC87
+.text:00000001403FF98C                 mov     r9d, r13d
+.text:00000001403FF98F                 mov     r8, rdi
+.text:00000001403FF992                 mov     edx, 9
+.text:00000001403FF997                 call    WbWarbirdMixRound
+.text:00000001403FF99C                 mov     ebx, eax
+.text:00000001403FF99E                 mov     r8, rdi
+.text:00000001403FF9A1                 xor     ebx, r15d
+.text:00000001403FF9A4                 mov     edx, 8
+.text:00000001403FF9A9                 mov     r15, [rsp+78h+arg_0]
+.text:00000001403FF9B1                 mov     r9d, ebx
+.text:00000001403FF9B4                 mov     rcx, r15
+.text:00000001403FF9B7                 call    WbWarbirdMixRound
+.text:00000001403FF9BC                 mov     esi, eax
+.text:00000001403FF9BE                 mov     r8, rdi
+.text:00000001403FF9C1                 xor     esi, r13d
+.text:00000001403FF9C4                 mov     edx, 7
+.text:00000001403FF9C9                 mov     r9d, esi
+.text:00000001403FF9CC                 mov     rcx, r15
+.text:00000001403FF9CF                 call    WbWarbirdMixRound
+.text:00000001403FF9D4                 mov     ebp, eax
+.text:00000001403FF9D6                 mov     r8, rdi
+.text:00000001403FF9D9                 xor     ebp, ebx
+.text:00000001403FF9DB                 mov     edx, 6
+.text:00000001403FF9E0                 mov     r9d, ebp
+.text:00000001403FF9E3                 mov     rcx, r15
+.text:00000001403FF9E6                 call    WbWarbirdMixRound
+.text:00000001403FF9EB                 mov     ebx, eax
+.text:00000001403FF9ED                 mov     r8, rdi
+.text:00000001403FF9F0                 xor     ebx, esi
+.text:00000001403FF9F2                 mov     edx, 5
+.text:00000001403FF9F7                 mov     r9d, ebx
+.text:00000001403FF9FA                 mov     rcx, r15
+.text:00000001403FF9FD                 call    WbWarbirdMixRound
+.text:00000001403FFA02                 mov     esi, eax
+.text:00000001403FFA04                 mov     r8, rdi
+.text:00000001403FFA07                 xor     esi, ebp
+.text:00000001403FFA09                 mov     edx, 4
+.text:00000001403FFA0E                 mov     r9d, esi
+.text:00000001403FFA11                 mov     rcx, r15
+.text:00000001403FFA14                 call    WbWarbirdMixRound
+.text:00000001403FFA19                 mov     ebp, eax
+.text:00000001403FFA1B                 mov     r8, rdi
+.text:00000001403FFA1E                 xor     ebp, ebx
+.text:00000001403FFA20                 mov     edx, 3
+.text:00000001403FFA25                 mov     r9d, ebp
+.text:00000001403FFA28                 mov     rcx, r15
+.text:00000001403FFA2B                 call    WbWarbirdMixRound
+.text:00000001403FFA30                 mov     ebx, eax
+.text:00000001403FFA32                 mov     r8, rdi
+.text:00000001403FFA35                 xor     ebx, esi
+.text:00000001403FFA37                 mov     edx, 2
+.text:00000001403FFA3C                 mov     r9d, ebx
+.text:00000001403FFA3F                 mov     rcx, r15
+.text:00000001403FFA42                 call    WbWarbirdMixRound
+.text:00000001403FFA47                 mov     esi, eax
+.text:00000001403FFA49                 mov     r8, rdi
+.text:00000001403FFA4C                 xor     esi, ebp
+.text:00000001403FFA4E                 mov     edx, 1
+.text:00000001403FFA53                 mov     r9d, esi
+.text:00000001403FFA56                 mov     rcx, r15
+.text:00000001403FFA59                 call    WbWarbirdMixRound
+.text:00000001403FFA5E                 mov     ebp, eax
+.text:00000001403FFA60                 mov     r8, rdi
+.text:00000001403FFA63                 xor     ebp, ebx
+.text:00000001403FFA65                 xor     edx, edx
+.text:00000001403FFA67                 mov     r9d, ebp
+.text:00000001403FFA6A                 mov     rcx, r15
+.text:00000001403FFA6D                 call    WbWarbirdMixRound
+.text:00000001403FFA72                 mov     r15d, dword ptr [rsp+78h+Size]
+.text:00000001403FFA7A                 lea     rcx, [rsp+78h+var_50] ; void *
+.text:00000001403FFA7F                 and     [rsp+78h+var_50], 0
+.text:00000001403FFA85                 mov     ebx, eax
+.text:00000001403FFA87                 mov     r8d, r15d       ; Size
+.text:00000001403FFA8A                 mov     [rsp+78h+var_48], r15
+.text:00000001403FFA8F                 mov     rdx, r12        ; Src
+.text:00000001403FFA92                 xor     ebx, esi
+.text:00000001403FFA94                 call    memmove
+.text:00000001403FFA99                 mov     rsi, [rsp+78h+var_50]
+.text:00000001403FFA9E                 xor     ebp, esi
+.text:00000001403FFAA0                 mov     rcx, rsi
+.text:00000001403FFAA3                 mov     dword ptr [rsp+78h+Src], ebp
+.text:00000001403FFAA7                 shr     rcx, 20h
+.text:00000001403FFAAB                 mov     r8d, 8
+.text:00000001403FFAB1                 xor     ecx, ebx
+.text:00000001403FFAB3                 mov     [rsp+78h+var_50], rsi
+.text:00000001403FFAB8                 mov     dword ptr [rsp+78h+Src+4], ecx
+.text:00000001403FFABC                 sub     r8d, r15d       ; Size
+.text:00000001403FFABF                 lea     rcx, [rsp+78h+Src]
+.text:00000001403FFAC4                 xor     edx, edx        ; Val
+.text:00000001403FFAC6                 add     rcx, r15        ; void *
+.text:00000001403FFAC9                 call    memset_0
+.text:00000001403FFACE                 mov     rcx, [rsp+78h+arg_10] ; void *
+.text:00000001403FFAD6                 lea     rdx, [rsp+78h+Src] ; Src
+.text:00000001403FFADB                 mov     r8d, r15d       ; Size
+.text:00000001403FFADE                 call    memmove
+.text:00000001403FFAE3                 mov     r8, [rsp+78h+arg_10]
+.text:00000001403FFAEB                 mov     rax, [rsp+78h+var_48]
+.text:00000001403FFAF0                 mov     r13d, dword ptr [rsp+78h+Src+4]
+.text:00000001403FFAF5                 mov     r15d, dword ptr [rsp+78h+Src]
+.text:00000001403FFAFA                 mov     rbp, [rsp+78h+arg_0]
+.text:00000001403FFB02
+.text:00000001403FFB02 loc_1403FFB02:                          ; CODE XREF: WbMixWarbirdBlockV1+370↓j
+.text:00000001403FFB02                 add     rax, r8
+.text:00000001403FFB05                 shr     r14d, 3
+.text:00000001403FFB09                 mov     [rsp+78h+Src], rax
+.text:00000001403FFB0E                 test    r14d, r14d
+.text:00000001403FFB11                 jz      loc_1403FFC6E
+.text:00000001403FFB17                 mov     ecx, r14d
+.text:00000001403FFB1A                 sub     r12, r8
+.text:00000001403FFB1D                 mov     [rsp+78h+var_48], rcx
+.text:00000001403FFB22
+.text:00000001403FFB22 loc_1403FFB22:                          ; CODE XREF: WbMixWarbirdBlockV1+348↓j
+.text:00000001403FFB22                 mov     rbx, [r12+rax]
+.text:00000001403FFB26                 mov     r8, rdi
+.text:00000001403FFB29                 xor     r15d, ebx
+.text:00000001403FFB2C                 xor     edx, edx
+.text:00000001403FFB2E                 mov     r9d, r15d
+.text:00000001403FFB31                 mov     rcx, rbp
+.text:00000001403FFB34                 call    WbWarbirdMixRound
+.text:00000001403FFB39                 mov     rcx, rbx
+.text:00000001403FFB3C                 mov     r8, rdi
+.text:00000001403FFB3F                 shr     rcx, 20h
+.text:00000001403FFB43                 mov     edx, 1
+.text:00000001403FFB48                 xor     eax, ecx
+.text:00000001403FFB4A                 mov     rcx, rbp
+.text:00000001403FFB4D                 xor     r13d, eax
+.text:00000001403FFB50                 mov     r9d, r13d
+.text:00000001403FFB53                 call    WbWarbirdMixRound
+.text:00000001403FFB58                 mov     rcx, [rsp+78h+arg_0]
+.text:00000001403FFB60                 mov     ebp, eax
+.text:00000001403FFB62                 xor     ebp, r15d
+.text:00000001403FFB65                 mov     r8, rdi
+.text:00000001403FFB68                 mov     r9d, ebp
+.text:00000001403FFB6B                 mov     edx, 2
+.text:00000001403FFB70                 call    WbWarbirdMixRound
+.text:00000001403FFB75                 mov     r14d, eax
+.text:00000001403FFB78                 mov     r8, rdi
+.text:00000001403FFB7B                 xor     r14d, r13d
+.text:00000001403FFB7E                 mov     edx, 3
+.text:00000001403FFB83                 mov     r13, [rsp+78h+arg_0]
+.text:00000001403FFB8B                 mov     r9d, r14d
+.text:00000001403FFB8E                 mov     rcx, r13
+.text:00000001403FFB91                 call    WbWarbirdMixRound
+.text:00000001403FFB96                 mov     r15d, eax
+.text:00000001403FFB99                 mov     r8, rdi
+.text:00000001403FFB9C                 xor     r15d, ebp
+.text:00000001403FFB9F                 mov     edx, 4
+.text:00000001403FFBA4                 mov     r9d, r15d
+.text:00000001403FFBA7                 mov     rcx, r13
+.text:00000001403FFBAA                 call    WbWarbirdMixRound
+.text:00000001403FFBAF                 mov     ebp, eax
+.text:00000001403FFBB1                 mov     r8, rdi
+.text:00000001403FFBB4                 xor     ebp, r14d
+.text:00000001403FFBB7                 mov     edx, 5
+.text:00000001403FFBBC                 mov     r9d, ebp
+.text:00000001403FFBBF                 mov     rcx, r13
+.text:00000001403FFBC2                 call    WbWarbirdMixRound
+.text:00000001403FFBC7                 mov     r14d, eax
+.text:00000001403FFBCA                 mov     r8, rdi
+.text:00000001403FFBCD                 xor     r14d, r15d
+.text:00000001403FFBD0                 mov     edx, 6
+.text:00000001403FFBD5                 mov     r9d, r14d
+.text:00000001403FFBD8                 mov     rcx, r13
+.text:00000001403FFBDB                 call    WbWarbirdMixRound
+.text:00000001403FFBE0                 mov     r15d, eax
+.text:00000001403FFBE3                 mov     r8, rdi
+.text:00000001403FFBE6                 xor     r15d, ebp
+.text:00000001403FFBE9                 mov     edx, 7
+.text:00000001403FFBEE                 mov     r9d, r15d
+.text:00000001403FFBF1                 mov     rcx, r13
+.text:00000001403FFBF4                 call    WbWarbirdMixRound
+.text:00000001403FFBF9                 mov     ebp, eax
+.text:00000001403FFBFB                 mov     r8, rdi
+.text:00000001403FFBFE                 xor     ebp, r14d
+.text:00000001403FFC01                 mov     edx, 8
+.text:00000001403FFC06                 mov     r9d, ebp
+.text:00000001403FFC09                 mov     rcx, r13
+.text:00000001403FFC0C                 call    WbWarbirdMixRound
+.text:00000001403FFC11                 mov     rcx, [rsp+78h+arg_0]
+.text:00000001403FFC19                 mov     r13d, eax
+.text:00000001403FFC1C                 xor     r13d, r15d
+.text:00000001403FFC1F                 mov     r8, rdi
+.text:00000001403FFC22                 mov     r9d, r13d
+.text:00000001403FFC25                 mov     edx, 9
+.text:00000001403FFC2A                 call    WbWarbirdMixRound
+.text:00000001403FFC2F                 mov     r15d, eax
+.text:00000001403FFC32                 mov     rax, [rsp+78h+Src]
+.text:00000001403FFC37                 xor     r15d, ebp
+.text:00000001403FFC3A                 xor     r15d, esi
+.text:00000001403FFC3D                 mov     rsi, rbx
+.text:00000001403FFC40                 xor     r13d, dword ptr [rsp+78h+var_50+4]
+.text:00000001403FFC45                 mov     [rsp+78h+var_50], rbx
+.text:00000001403FFC4A                 mov     [rax], r15d
+.text:00000001403FFC4D                 mov     rbp, [rsp+78h+arg_0]
+.text:00000001403FFC55                 mov     [rax+4], r13d
+.text:00000001403FFC59                 add     rax, 8
+.text:00000001403FFC5D                 sub     [rsp+78h+var_48], 1
+.text:00000001403FFC63                 mov     [rsp+78h+Src], rax
+.text:00000001403FFC68                 jnz     loc_1403FFB22
+.text:00000001403FFC6E
+.text:00000001403FFC6E loc_1403FFC6E:                          ; CODE XREF: WbMixWarbirdBlockV1+1F1↑j
+.text:00000001403FFC6E                 mov     rbx, [rsp+78h+arg_8]
+.text:00000001403FFC76                 add     rsp, 40h
+.text:00000001403FFC7A                 pop     r15
+.text:00000001403FFC7C                 pop     r14
+.text:00000001403FFC7E                 pop     r13
+.text:00000001403FFC80                 pop     r12
+.text:00000001403FFC82                 pop     rdi
+.text:00000001403FFC83                 pop     rsi
+.text:00000001403FFC84                 pop     rbp
+.text:00000001403FFC85
+.text:00000001403FFC85 locret_1403FFC85:                       ; CODE XREF: WbMixWarbirdBlockV1+3↑j
+.text:00000001403FFC85                 retn
+.text:00000001403FFC85 ; ---------------------------------------------------------------------------
+.text:00000001403FFC86                 db 0CCh
+.text:00000001403FFC87 ; ---------------------------------------------------------------------------
+.text:00000001403FFC87
+.text:00000001403FFC87 loc_1403FFC87:                          ; CODE XREF: WbMixWarbirdBlockV1+66↑j
+.text:00000001403FFC87                 xor     esi, esi
+.text:00000001403FFC89                 mov     [rsp+78h+var_50], rsi
+.text:00000001403FFC8E                 xor     eax, eax
+.text:00000001403FFC90                 jmp     loc_1403FFB02
+.text:00000001403FFC90 WbMixWarbirdBlockV1 endp
+
+
+
+// High-level pseudo-code for sub_1403FFCA0
+__int64 __fastcall WbMixWarbirdBlockV2(
+    BYTE* Key,                    // rcx - mixing key / state
+    BYTE* Src,                    // rdx - source data
+    DWORD Size,                   // r9  - data size
+    BYTE* Output,                 // r8  - destination buffer
+    DWORD* ExtraOut,              // arg_20 - extra output (often header)
+    DWORD  Flags,                 // arg_28
+    BYTE*  FinalOutPtr            // arg_30
+)
+{
+    if (Size == 0) return 0;
+
+    BYTE lastByte = Src[Size-1];
+    *ExtraOut = lastByte;                     // Save last byte (header/footer)
+
+    DWORD remainder = Size & 7;               // Size % 8
+    DWORD fullBlocks = Size >> 3;             // Size / 8
+
+    DWORD v14 = Flags;                        // some running state / key material
+    DWORD v15 = ~Flags;                       // often used in XORs
+
+    // === Phase 1: Mix remainder (0-7 bytes) ===
+    if (remainder != 0)
+    {
+        DWORD temp[2] = {0};
+
+        // 9 mixing rounds on the small block
+        for (int round = 9; round >= 0; round--)
+        {
+            DWORD mixed = WbWarbirdMixRound(Key, round, /* params */);
+            // accumulating XOR chain with previous results
+        }
+
+        // Copy the mixed remainder to temp buffer
+        memmove(temp, Src, remainder);
+
+        // Final mixing on the temp buffer
+        // ... (more rounds + XOR accumulation)
+
+        // Copy mixed remainder to Output
+        memmove(Output, temp, remainder);
+
+        // Update running state
+    }
+
+    // === Phase 2: Mix full 8-byte blocks ===
+    if (fullBlocks > 0)
+    {
+        BYTE* current = Output + remainder;
+        BYTE* srcPos = Src + remainder;
+
+        for (DWORD i = 0; i < fullBlocks; i++)
+        {
+            QWORD block = *(QWORD*)srcPos;
+
+            DWORD x = /* running state */;
+            DWORD y = /* another accumulator */;
+
+            // 9 mixing rounds on this 8-byte block
+            for (int round = 9; round >= 0; round--)
+            {
+                DWORD mixed = WbWarbirdMixRound(Key, round, block, x, y, ...);
+                // heavy XOR/rotate chain between rounds
+            }
+
+            // Write mixed block
+            *(DWORD*)current     = finalLowDword;
+            *(DWORD*)(current+4) = finalHighDword;
+
+            current += 8;
+            srcPos  += 8;
+        }
+    }
+
+    // Final cleanup / state update
+    *FinalOutPtr = ...;
+
+    return 0;   // or status
+}
+
+.text:00000001403FFCA0 WbMixWarbirdBlockV2 proc near           ; CODE XREF: WbCreateHeapExecutedBlock+35C↓p
+.text:00000001403FFCA0                                         ; WbCreateHeapExecutedBlock+4E3↓p ...
+.text:00000001403FFCA0
+.text:00000001403FFCA0 Src             = dword ptr -58h
+.text:00000001403FFCA0 var_54          = dword ptr -54h
+.text:00000001403FFCA0 var_50          = qword ptr -50h
+.text:00000001403FFCA0 var_48          = qword ptr -48h
+.text:00000001403FFCA0 var_40          = qword ptr -40h
+.text:00000001403FFCA0 var_38          = qword ptr -38h
+.text:00000001403FFCA0 var_30          = qword ptr -30h
+.text:00000001403FFCA0 var_28          = qword ptr -28h
+.text:00000001403FFCA0 var_20          = qword ptr -20h
+.text:00000001403FFCA0 arg_0           = qword ptr  8
+.text:00000001403FFCA0 arg_8           = qword ptr  10h
+.text:00000001403FFCA0 arg_10          = qword ptr  18h
+.text:00000001403FFCA0 arg_18          = dword ptr  20h
+.text:00000001403FFCA0 arg_20          = qword ptr  28h
+.text:00000001403FFCA0 arg_28          = dword ptr  30h
+.text:00000001403FFCA0 arg_30          = qword ptr  38h
+.text:00000001403FFCA0
+.text:00000001403FFCA0                 test    r9d, r9d
+.text:00000001403FFCA3                 jz      locret_140400023
+.text:00000001403FFCA9                 mov     rax, rsp
+.text:00000001403FFCAC                 mov     [rax+20h], r9d
+.text:00000001403FFCB0                 mov     [rax+18h], r8
+.text:00000001403FFCB4                 push    rsi
+.text:00000001403FFCB5                 push    r12
+.text:00000001403FFCB7                 push    r13
+.text:00000001403FFCB9                 sub     rsp, 60h
+.text:00000001403FFCBD
+.text:00000001403FFCBD loc_1403FFCBD:                          ; DATA XREF: .rdata:000000014009A6B4↑o
+.text:00000001403FFCBD                                         ; .rdata:000000014009A6C4↑o ...
+.text:00000001403FFCBD                 mov     [rax+8], rbx
+.text:00000001403FFCC1                 mov     r13d, r9d
+.text:00000001403FFCC4                 mov     rbx, [rsp+78h+arg_20]
+.text:00000001403FFCCC                 mov     r12, rdx
+.text:00000001403FFCCF                 mov     [rax-28h], rdi
+.text:00000001403FFCD3                 mov     rsi, rcx
+.text:00000001403FFCD6                 mov     [rax-30h], r14
+.text:00000001403FFCDA                 mov     r14d, [rsp+78h+arg_28]
+.text:00000001403FFCE2                 mov     edi, r14d
+.text:00000001403FFCE5                 mov     [rax-38h], r15
+.text:00000001403FFCE9                 not     edi
+.text:00000001403FFCEB                 mov     r15d, r9d
+.text:00000001403FFCEE                 mov     [rax-20h], rbp
+.text:00000001403FFCF2                 mov     qword ptr [rax-58h], 0
+.text:00000001403FFCFA                 mov     [rsp+78h+var_50], r14
+.text:00000001403FFCFF                 and     r15d, 7
+.text:00000001403FFD03                 jz      loc_1403FFE66
+.text:00000001403FFD09                 mov     r9d, r14d
+.text:00000001403FFD0C                 mov     r8, rbx
+.text:00000001403FFD0F                 mov     edx, 9
+.text:00000001403FFD14                 call    WbWarbirdMixRound
+.text:00000001403FFD19                 mov     ebp, eax
+.text:00000001403FFD1B                 mov     r8, rbx
+.text:00000001403FFD1E                 xor     ebp, edi
+.text:00000001403FFD20                 mov     edx, 8
+.text:00000001403FFD25                 mov     r9d, ebp
+.text:00000001403FFD28                 mov     rcx, rsi
+.text:00000001403FFD2B                 call    WbWarbirdMixRound
+.text:00000001403FFD30                 mov     edi, eax
+.text:00000001403FFD32                 mov     r8, rbx
+.text:00000001403FFD35                 xor     edi, r14d
+.text:00000001403FFD38                 mov     edx, 7
+.text:00000001403FFD3D                 mov     r9d, edi
+.text:00000001403FFD40                 mov     rcx, rsi
+.text:00000001403FFD43                 call    WbWarbirdMixRound
+.text:00000001403FFD48                 mov     r14d, eax
+.text:00000001403FFD4B                 mov     r8, rbx
+.text:00000001403FFD4E                 xor     r14d, ebp
+.text:00000001403FFD51                 mov     edx, 6
+.text:00000001403FFD56                 mov     r9d, r14d
+.text:00000001403FFD59                 mov     rcx, rsi
+.text:00000001403FFD5C                 call    WbWarbirdMixRound
+.text:00000001403FFD61                 mov     ebp, eax
+.text:00000001403FFD63                 mov     r8, rbx
+.text:00000001403FFD66                 xor     ebp, edi
+.text:00000001403FFD68                 mov     edx, 5
+.text:00000001403FFD6D                 mov     r9d, ebp
+.text:00000001403FFD70                 mov     rcx, rsi
+.text:00000001403FFD73                 call    WbWarbirdMixRound
+.text:00000001403FFD78                 mov     edi, eax
+.text:00000001403FFD7A                 mov     r8, rbx
+.text:00000001403FFD7D                 xor     edi, r14d
+.text:00000001403FFD80                 mov     edx, 4
+.text:00000001403FFD85                 mov     r9d, edi
+.text:00000001403FFD88                 mov     rcx, rsi
+.text:00000001403FFD8B                 call    WbWarbirdMixRound
+.text:00000001403FFD90                 mov     r14d, eax
+.text:00000001403FFD93                 mov     r8, rbx
+.text:00000001403FFD96                 xor     r14d, ebp
+.text:00000001403FFD99                 mov     edx, 3
+.text:00000001403FFD9E                 mov     r9d, r14d
+.text:00000001403FFDA1                 mov     rcx, rsi
+.text:00000001403FFDA4                 call    WbWarbirdMixRound
+.text:00000001403FFDA9                 mov     ebp, eax
+.text:00000001403FFDAB                 mov     r8, rbx
+.text:00000001403FFDAE                 xor     ebp, edi
+.text:00000001403FFDB0                 mov     edx, 2
+.text:00000001403FFDB5                 mov     r9d, ebp
+.text:00000001403FFDB8                 mov     rcx, rsi
+.text:00000001403FFDBB                 call    WbWarbirdMixRound
+.text:00000001403FFDC0                 mov     edi, eax
+.text:00000001403FFDC2                 mov     r8, rbx
+.text:00000001403FFDC5                 xor     edi, r14d
+.text:00000001403FFDC8                 mov     edx, 1
+.text:00000001403FFDCD                 mov     r9d, edi
+.text:00000001403FFDD0                 mov     rcx, rsi
+.text:00000001403FFDD3                 call    WbWarbirdMixRound
+.text:00000001403FFDD8                 mov     r14d, eax
+.text:00000001403FFDDB                 mov     r8, rbx
+.text:00000001403FFDDE                 xor     r14d, ebp
+.text:00000001403FFDE1                 xor     edx, edx
+.text:00000001403FFDE3                 mov     r9d, r14d
+.text:00000001403FFDE6                 mov     rcx, rsi
+.text:00000001403FFDE9                 call    WbWarbirdMixRound
+.text:00000001403FFDEE                 mov     ebp, eax
+.text:00000001403FFDF0                 mov     [rsp+78h+var_50], 0
+.text:00000001403FFDF9                 mov     r8d, r15d       ; Size
+.text:00000001403FFDFC                 lea     rcx, [rsp+78h+var_50] ; void *
+.text:00000001403FFE01                 mov     rdx, r12        ; Src
+.text:00000001403FFE04                 xor     ebp, edi
+.text:00000001403FFE06                 call    memmove
+.text:00000001403FFE0B                 mov     rdi, [rsp+78h+var_50]
+.text:00000001403FFE10                 xor     r14d, edi
+.text:00000001403FFE13                 mov     rcx, rdi
+.text:00000001403FFE16                 shr     rcx, 20h
+.text:00000001403FFE1A                 xor     ecx, ebp
+.text:00000001403FFE1C                 mov     [rsp+78h+Src], r14d
+.text:00000001403FFE21                 mov     [rsp+78h+var_54], ecx
+.text:00000001403FFE25                 mov     r8d, 8
+.text:00000001403FFE2B                 lea     rcx, [rsp+78h+Src]
+.text:00000001403FFE30                 sub     r8d, r15d       ; Size
+.text:00000001403FFE33                 add     rcx, r15        ; void *
+.text:00000001403FFE36                 xor     edx, edx        ; Val
+.text:00000001403FFE38                 call    memset_0
+.text:00000001403FFE3D                 mov     rcx, [rsp+78h+arg_10] ; void *
+.text:00000001403FFE45                 lea     rdx, [rsp+78h+Src] ; Src
+.text:00000001403FFE4A                 mov     r8d, r15d       ; Size
+.text:00000001403FFE4D                 call    memmove
+.text:00000001403FFE52                 mov     r8, [rsp+78h+arg_10]
+.text:00000001403FFE5A                 mov     r14, rdi
+.text:00000001403FFE5D                 shr     r14, 20h
+.text:00000001403FFE61                 mov     [rsp+78h+var_50], r14
+.text:00000001403FFE66
+.text:00000001403FFE66 loc_1403FFE66:                          ; CODE XREF: WbMixWarbirdBlockV2+63↑j
+.text:00000001403FFE66                 mov     ecx, r13d
+.text:00000001403FFE69                 lea     rax, [r15+r8]
+.text:00000001403FFE6D                 shr     ecx, 3
+.text:00000001403FFE70                 mov     [rsp+78h+var_48], rax
+.text:00000001403FFE75                 test    ecx, ecx
+.text:00000001403FFE77                 jz      loc_1403FFFEB
+.text:00000001403FFE7D                 mov     r14d, [rsp+78h+var_54]
+.text:00000001403FFE82                 sub     r12, r8
+.text:00000001403FFE85                 mov     r15d, [rsp+78h+Src]
+.text:00000001403FFE8A                 mov     [rsp+78h+arg_8], r12
+.text:00000001403FFE92                 mov     [rsp+78h+var_40], rcx
+.text:00000001403FFE97                 nop     word ptr [rax+rax+00000000h]
+.text:00000001403FFEA0
+.text:00000001403FFEA0 loc_1403FFEA0:                          ; CODE XREF: WbMixWarbirdBlockV2+335↓j
+.text:00000001403FFEA0                 mov     r12, [r12+rax]
+.text:00000001403FFEA4                 mov     r8, rbx
+.text:00000001403FFEA7                 mov     r13, r12
+.text:00000001403FFEAA                 mov     edx, 9
+.text:00000001403FFEAF                 shr     r13, 20h
+.text:00000001403FFEB3                 mov     rcx, rsi
+.text:00000001403FFEB6                 xor     r14d, r13d
+.text:00000001403FFEB9                 mov     r9d, r14d
+.text:00000001403FFEBC                 call    WbWarbirdMixRound
+.text:00000001403FFEC1                 xor     eax, r12d
+.text:00000001403FFEC4                 mov     r8, rbx
+.text:00000001403FFEC7                 xor     r15d, eax
+.text:00000001403FFECA                 mov     edx, 8
+.text:00000001403FFECF                 mov     r9d, r15d
+.text:00000001403FFED2                 mov     rcx, rsi
+.text:00000001403FFED5                 call    WbWarbirdMixRound
+.text:00000001403FFEDA                 mov     ebp, eax
+.text:00000001403FFEDC                 mov     r8, rbx
+.text:00000001403FFEDF                 xor     ebp, r14d
+.text:00000001403FFEE2                 mov     edx, 7
+.text:00000001403FFEE7                 mov     r9d, ebp
+.text:00000001403FFEEA                 mov     rcx, rsi
+.text:00000001403FFEED                 call    WbWarbirdMixRound
+.text:00000001403FFEF2                 mov     r14d, eax
+.text:00000001403FFEF5                 mov     r8, rbx
+.text:00000001403FFEF8                 xor     r14d, r15d
+.text:00000001403FFEFB                 mov     edx, 6
+.text:00000001403FFF00                 mov     r9d, r14d
+.text:00000001403FFF03                 mov     rcx, rsi
+.text:00000001403FFF06                 call    WbWarbirdMixRound
+.text:00000001403FFF0B                 mov     r15d, eax
+.text:00000001403FFF0E                 mov     r8, rbx
+.text:00000001403FFF11                 xor     r15d, ebp
+.text:00000001403FFF14                 mov     edx, 5
+.text:00000001403FFF19                 mov     r9d, r15d
+.text:00000001403FFF1C                 mov     rcx, rsi
+.text:00000001403FFF1F                 call    WbWarbirdMixRound
+.text:00000001403FFF24                 mov     ebp, eax
+.text:00000001403FFF26                 mov     r8, rbx
+.text:00000001403FFF29                 xor     ebp, r14d
+.text:00000001403FFF2C                 mov     edx, 4
+.text:00000001403FFF31                 mov     r9d, ebp
+.text:00000001403FFF34                 mov     rcx, rsi
+.text:00000001403FFF37                 call    WbWarbirdMixRound
+.text:00000001403FFF3C                 mov     r14d, eax
+.text:00000001403FFF3F                 mov     r8, rbx
+.text:00000001403FFF42                 xor     r14d, r15d
+.text:00000001403FFF45                 mov     edx, 3
+.text:00000001403FFF4A                 mov     r9d, r14d
+.text:00000001403FFF4D                 mov     rcx, rsi
+.text:00000001403FFF50                 call    WbWarbirdMixRound
+.text:00000001403FFF55                 mov     r15d, eax
+.text:00000001403FFF58                 mov     r8, rbx
+.text:00000001403FFF5B                 xor     r15d, ebp
+.text:00000001403FFF5E                 mov     edx, 2
+.text:00000001403FFF63                 mov     r9d, r15d
+.text:00000001403FFF66                 mov     rcx, rsi
+.text:00000001403FFF69                 call    WbWarbirdMixRound
+.text:00000001403FFF6E                 mov     ebp, eax
+.text:00000001403FFF70                 mov     r8, rbx
+.text:00000001403FFF73                 xor     ebp, r14d
+.text:00000001403FFF76                 mov     edx, 1
+.text:00000001403FFF7B                 mov     r9d, ebp
+.text:00000001403FFF7E                 mov     rcx, rsi
+.text:00000001403FFF81                 call    WbWarbirdMixRound
+.text:00000001403FFF86                 xor     eax, r15d
+.text:00000001403FFF89                 mov     r8, rbx
+.text:00000001403FFF8C                 mov     r15d, eax
+.text:00000001403FFF8F                 mov     r9d, eax
+.text:00000001403FFF92                 xor     edx, edx
+.text:00000001403FFF94                 mov     rcx, rsi
+.text:00000001403FFF97                 xor     r15d, edi
+.text:00000001403FFF9A                 call    WbWarbirdMixRound
+.text:00000001403FFF9F                 mov     r14d, eax
+.text:00000001403FFFA2                 mov     rax, [rsp+78h+var_48]
+.text:00000001403FFFA7                 xor     r14d, ebp
+.text:00000001403FFFAA                 xor     r14d, dword ptr [rsp+78h+var_50]
+.text:00000001403FFFAF                 mov     [rax], r15d
+.text:00000001403FFFB2                 mov     [rax+4], r14d
+.text:00000001403FFFB6                 add     rax, 8
+.text:00000001403FFFBA                 mov     [rsp+78h+var_48], rax
+.text:00000001403FFFBF                 sub     [rsp+78h+var_40], 1
+.text:00000001403FFFC5                 mov     edi, r12d
+.text:00000001403FFFC8                 mov     r12, [rsp+78h+arg_8]
+.text:00000001403FFFD0                 mov     dword ptr [rsp+78h+var_50], r13d
+.text:00000001403FFFD5                 jnz     loc_1403FFEA0
+.text:00000001403FFFDB                 mov     r13d, [rsp+78h+arg_18]
+.text:00000001403FFFE3                 mov     r8, [rsp+78h+arg_10]
+.text:00000001403FFFEB
+.text:00000001403FFFEB loc_1403FFFEB:                          ; CODE XREF: WbMixWarbirdBlockV2+1D7↑j
+.text:00000001403FFFEB                 mov     r15, [rsp+78h+var_38]
+.text:00000001403FFFF0                 lea     eax, [r13-1]
+.text:00000001403FFFF4                 movzx   edx, byte ptr [rax+r8]
+.text:00000001403FFFF9                 mov     rax, [rsp+78h+arg_30]
+.text:0000000140400001                 mov     r14, [rsp+78h+var_30]
+.text:0000000140400006                 mov     rdi, [rsp+78h+var_28]
+.text:000000014040000B                 mov     rbp, [rsp+78h+var_20]
+.text:0000000140400010                 mov     rbx, [rsp+78h+arg_0]
+.text:0000000140400018                 mov     [rax], dl
+.text:000000014040001A                 add     rsp, 60h
+.text:000000014040001E                 pop     r13
+.text:0000000140400020                 pop     r12
+.text:0000000140400022                 pop     rsi
+.text:0000000140400023
+.text:0000000140400023 locret_140400023:                       ; CODE XREF: WbMixWarbirdBlockV2+3↑j
+.text:0000000140400023                 retn
+.text:0000000140400023 ; ---------------------------------------------------------------------------
+.text:0000000140400024 algn_140400024:                         ; DATA XREF: .pdata:00000001400F3748↑o
+.text:0000000140400024                                         ; .pdata:00000001400F3754↑o ...
+.text:0000000140400024                 align 10h
+.text:0000000140400024 WbMixWarbirdBlockV2 endp
+
+
+// __int64 __fastcall sub_1409E48AC(
+//     PVOID Context,           // rcx - some larger structure (process/context)
+//     PPROTECTED_SEGMENT_DESC Desc,  // rdx - segment descriptor { flags, offset, size, ... }
+//     PVOID* OutSomething      // r8?
+// )
+__int64 WbDecryptAndFixupWarbirdSegment(
+    PVOID Context,
+    PPROTECTED_SEGMENT_DESC Desc,
+    /* other params */)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    PMDL Mdl = NULL;
+    PVOID KernelMapping = NULL;
+    PVOID UserVa = NULL;
+
+    __try
+    {
+        // 1. Calculate target user VA
+        ULONG Offset = Desc->Offset & 0x0FFFFFFF;
+        UserVa = (BYTE*)Context->Base + Offset;
+
+        // 2. Validate the memory region (CI / signing check)
+        Status = MmValidateMemoryRegion(UserVa, Desc->Size, /* flags */);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+
+        // 3. Make the pages kernel-writable (executable or data)
+        if (Desc->Flags & CODE_FLAG)   // test al, 2
+            Status = WbMakeUserExecutablePagesKernelWritable(UserVa, Desc->Size, &Mdl, &KernelMapping);
+        else
+            Status = WbMakeUserDataPagesKernelWritable(UserVa, Desc->Size, &Mdl, &KernelMapping);
+
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+
+        // 4. Prepare context structure for Warbird mixer
+        WARBIRD_CONTEXT ctx = {0};
+        // Copy a bunch of fields from Context->SomeStruct into ctx (xmm moves, 0x80+ bytes)
+        // This includes encryption keys, state, etc.
+
+        // 5. Decrypt / Fixup the segment using Warbird mixer
+        Status = WbMixWarbirdBlockV1(/* key from ctx */, KernelMapping, Desc->Size, KernelMapping, ...);
+
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+
+        // 6. Additional fixups / header patching
+        if (/* condition */)
+            *(DWORD*)UserVa = Desc->SomeValue;
+
+        // 7. More processing (sub_140A23018 / other mixer)
+        Status = WbExecuteUserMemoryOperation(...);
+
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = GetExceptionCode();
+    }
+
+Cleanup:
+    // Always cleanup the MDL mapping
+    WbCleanupUserWritableMapping(Mdl);
+
+    return Status;
+}
+
+PAGE:00000001409E48AC WbDecryptAndFixupWarbirdSegment proc near
+PAGE:00000001409E48AC                                         ; CODE XREF: sub_1409E4814+49↑p
+PAGE:00000001409E48AC                                         ; DATA XREF: .pdata:000000014013579C↑o
+PAGE:00000001409E48AC
+PAGE:00000001409E48AC var_120         = qword ptr -120h
+PAGE:00000001409E48AC var_118         = dword ptr -118h
+PAGE:00000001409E48AC var_110         = qword ptr -110h
+PAGE:00000001409E48AC var_100         = byte ptr -100h
+PAGE:00000001409E48AC var_F8          = qword ptr -0F8h
+PAGE:00000001409E48AC Mdl             = qword ptr -0F0h
+PAGE:00000001409E48AC var_E0          = qword ptr -0E0h
+PAGE:00000001409E48AC var_D8          = xmmword ptr -0D8h
+PAGE:00000001409E48AC var_C8          = xmmword ptr -0C8h
+PAGE:00000001409E48AC var_B8          = xmmword ptr -0B8h
+PAGE:00000001409E48AC var_A8          = xmmword ptr -0A8h
+PAGE:00000001409E48AC var_98          = xmmword ptr -98h
+PAGE:00000001409E48AC var_88          = xmmword ptr -88h
+PAGE:00000001409E48AC var_78          = xmmword ptr -78h
+PAGE:00000001409E48AC var_68          = xmmword ptr -68h
+PAGE:00000001409E48AC var_58          = xmmword ptr -58h
+PAGE:00000001409E48AC var_48          = xmmword ptr -48h
+PAGE:00000001409E48AC var_30          = qword ptr -30h
+PAGE:00000001409E48AC arg_10          = qword ptr  20h
+PAGE:00000001409E48AC
+PAGE:00000001409E48AC ; __unwind { // __GSHandlerCheck
+PAGE:00000001409E48AC                 mov     [rsp-8+arg_10], rbx
+PAGE:00000001409E48B1                 push    rbp
+PAGE:00000001409E48B2                 push    rsi
+PAGE:00000001409E48B3                 push    rdi
+PAGE:00000001409E48B4                 push    r12
+PAGE:00000001409E48B6                 push    r14
+PAGE:00000001409E48B8                 lea     rbp, [rsp-20h]
+PAGE:00000001409E48BD                 sub     rsp, 120h
+PAGE:00000001409E48C4                 mov     rax, cs:__security_cookie
+PAGE:00000001409E48CB                 xor     rax, rsp
+PAGE:00000001409E48CE                 mov     [rbp+40h+var_30], rax
+PAGE:00000001409E48D2                 mov     edi, [rdx+4]
+PAGE:00000001409E48D5                 mov     rsi, rdx
+PAGE:00000001409E48D8                 mov     r8d, [rdx]
+PAGE:00000001409E48DB                 mov     r12d, 0FFFFFFFh
+PAGE:00000001409E48E1                 mov     edx, [rdx+8]
+PAGE:00000001409E48E4                 mov     r14, rcx
+PAGE:00000001409E48E7                 and     [rsp+140h+var_F8], 0
+PAGE:00000001409E48ED                 and     rdi, r12
+PAGE:00000001409E48F0                 add     rdi, [rcx+20h]
+PAGE:00000001409E48F4                 and     edx, r12d
+PAGE:00000001409E48F7                 and     [rsp+140h+Mdl], 0
+PAGE:00000001409E48FD                 mov     rcx, rdi        ; BaseAddress
+PAGE:00000001409E4900                 shr     r8d, 1
+PAGE:00000001409E4903                 not     r8d
+PAGE:00000001409E4906                 and     r8d, 1
+PAGE:00000001409E490A                 call    MmValidateMemoryRegion
+PAGE:00000001409E490F                 mov     ebx, eax
+PAGE:00000001409E4911                 test    eax, eax
+PAGE:00000001409E4913                 js      loc_1409E4A26
+PAGE:00000001409E4919                 mov     edx, [rsi+8]
+PAGE:00000001409E491C                 lea     r9, [rsp+140h+var_F8]
+PAGE:00000001409E4921                 mov     eax, [rsi]
+PAGE:00000001409E4923                 lea     r8, [rsp+140h+Mdl]
+PAGE:00000001409E4928                 and     edx, r12d       ; Length
+PAGE:00000001409E492B                 mov     rcx, rdi        ; VirtualAddress
+PAGE:00000001409E492E                 test    al, 2
+PAGE:00000001409E4930                 jnz     short loc_1409E493F
+PAGE:00000001409E4932                 call    WbMakeUserExecutablePagesKernelWritable
+PAGE:00000001409E4937                 mov     ebx, eax
+PAGE:00000001409E4939                 test    eax, eax
+PAGE:00000001409E493B                 js      short loc_1409E4946
+PAGE:00000001409E493D                 jmp     short loc_1409E494E
+PAGE:00000001409E493F ; ---------------------------------------------------------------------------
+PAGE:00000001409E493F
+PAGE:00000001409E493F loc_1409E493F:                          ; CODE XREF: WbDecryptAndFixupWarbirdSegment+84↑j
+PAGE:00000001409E493F                 call    WbMakeUserDataPagesKernelWritable
+PAGE:00000001409E4944                 mov     ebx, eax
+PAGE:00000001409E4946
+PAGE:00000001409E4946 loc_1409E4946:                          ; CODE XREF: WbDecryptAndFixupWarbirdSegment+8F↑j
+PAGE:00000001409E4946                 test    ebx, ebx
+PAGE:00000001409E4948                 js      loc_1409E4A26
+PAGE:00000001409E494E
+PAGE:00000001409E494E loc_1409E494E:                          ; CODE XREF: WbDecryptAndFixupWarbirdSegment+91↑j
+PAGE:00000001409E494E                 mov     r10, [r14+38h]
+PAGE:00000001409E4952                 lea     rcx, [rsp+140h+var_D8]
+PAGE:00000001409E4957                 mov     r8d, [rsi+4]
+PAGE:00000001409E495B                 lea     rax, off_140002D10
+PAGE:00000001409E4962                 mov     r9d, [rsi+8]
+PAGE:00000001409E4966                 mov     edx, 80h
+PAGE:00000001409E496B                 mov     [rsp+140h+var_E0], rax
+PAGE:00000001409E4970                 and     r8d, r12d
+PAGE:00000001409E4973                 movups  xmm0, xmmword ptr [r10+50h]
+PAGE:00000001409E4978                 lea     rax, [rsp+140h+var_100]
+PAGE:00000001409E497D                 and     r9d, r12d
+PAGE:00000001409E4980                 movups  xmm1, xmmword ptr [r10+60h]
+PAGE:00000001409E4985                 mov     [rsp+140h+var_110], rax
+PAGE:00000001409E498A                 mov     rax, [r10+48h]
+PAGE:00000001409E498E                 movups  xmmword ptr [rcx], xmm0
+PAGE:00000001409E4991                 mov     [rsp+140h+var_118], r8d
+PAGE:00000001409E4996                 movups  xmm0, xmmword ptr [r10+70h]
+PAGE:00000001409E499B                 mov     r8, [rsp+140h+var_F8]
+PAGE:00000001409E49A0                 movups  xmmword ptr [rcx+10h], xmm1
+PAGE:00000001409E49A4                 mov     [rsp+140h+var_100], 0
+PAGE:00000001409E49A9                 movups  xmm1, xmmword ptr [r10+80h]
+PAGE:00000001409E49B1                 mov     [rsp+140h+var_120], rax
+PAGE:00000001409E49B6                 movups  xmmword ptr [rcx+20h], xmm0
+PAGE:00000001409E49BA                 movups  xmm0, xmmword ptr [r10+90h]
+PAGE:00000001409E49C2                 movups  xmmword ptr [rcx+30h], xmm1
+PAGE:00000001409E49C6                 movups  xmm1, xmmword ptr [r10+0A0h]
+PAGE:00000001409E49CE                 movups  xmmword ptr [rcx+40h], xmm0
+PAGE:00000001409E49D2                 movups  xmm0, xmmword ptr [r10+0B0h]
+PAGE:00000001409E49DA                 movups  xmmword ptr [rcx+50h], xmm1
+PAGE:00000001409E49DE                 movups  xmm1, xmmword ptr [r10+rdx+50h]
+PAGE:00000001409E49E4                 movups  xmmword ptr [rcx+60h], xmm0
+PAGE:00000001409E49E8                 movups  xmm0, xmmword ptr [r10+0C0h]
+PAGE:00000001409E49F0                 movups  xmmword ptr [rcx+rdx-10h], xmm0
+PAGE:00000001409E49F5                 movups  xmm0, xmmword ptr [r10+rdx+60h]
+PAGE:00000001409E49FB                 movups  xmmword ptr [rcx+rdx], xmm1
+PAGE:00000001409E49FF                 movups  xmmword ptr [rcx+rdx+10h], xmm0
+PAGE:00000001409E4A04                 mov     rdx, rdi
+PAGE:00000001409E4A07                 lea     rcx, [rsp+140h+var_E0]
+PAGE:00000001409E4A0C                 call    WbMixWarbirdBlockV1
+PAGE:00000001409E4A11                 mov     eax, [rsi]
+PAGE:00000001409E4A13                 xor     ebx, ebx
+PAGE:00000001409E4A15                 movzx   ecx, [rsp+140h+var_100]
+PAGE:00000001409E4A1A                 and     eax, 0FFFFFC03h
+PAGE:00000001409E4A1F                 shl     ecx, 2
+PAGE:00000001409E4A22                 or      ecx, eax
+PAGE:00000001409E4A24                 mov     [rsi], ecx
+PAGE:00000001409E4A26
+PAGE:00000001409E4A26 loc_1409E4A26:                          ; CODE XREF: WbDecryptAndFixupWarbirdSegment+67↑j
+PAGE:00000001409E4A26                                         ; WbDecryptAndFixupWarbirdSegment+9C↑j
+PAGE:00000001409E4A26                 mov     rcx, [rsp+140h+Mdl] ; Mdl
+PAGE:00000001409E4A2B                 call    WbCleanupUserWritableMapping
+PAGE:00000001409E4A30                 mov     eax, ebx
+PAGE:00000001409E4A32                 mov     rcx, [rbp+40h+var_30]
+PAGE:00000001409E4A36                 xor     rcx, rsp        ; StackCookie
+PAGE:00000001409E4A39                 call    __security_check_cookie
+PAGE:00000001409E4A3E                 mov     rbx, [rsp+140h+arg_10]
+PAGE:00000001409E4A46                 add     rsp, 120h
+PAGE:00000001409E4A4D                 pop     r14
+PAGE:00000001409E4A4F                 pop     r12
+PAGE:00000001409E4A51                 pop     rdi
+PAGE:00000001409E4A52                 pop     rsi
+PAGE:00000001409E4A53                 pop     rbp
+PAGE:00000001409E4A54                 retn
+PAGE:00000001409E4A54 ; ---------------------------------------------------------------------------
+PAGE:00000001409E4A55                 db 0CCh
+PAGE:00000001409E4A55 ; } // starts at 1409E48AC
+PAGE:00000001409E4A55 WbDecryptAndFixupWarbirdSegment endp
+
